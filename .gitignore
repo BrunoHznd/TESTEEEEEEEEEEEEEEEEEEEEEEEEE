@@ -1,0 +1,28 @@
+# Python
+.env
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Node/React
+node_modules/
+project/node_modules/
+dist/
+project/dist/
+
+# Env and local config
+.env
+.env.local
+.env.*.local
+*.env
+
+# Data files
+/data/
+/data/*.json
+
+# IDE/editor
+.vscode/
+.idea/
+.DS_Store
+.env
