@@ -1,9 +1,66 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Site } from '../types';
 
 export const useSiteMonitor = () => {
   const [sites, setSites] = useState<Site[]>([]);
   const [isMonitoring, setIsMonitoring] = useState(false);
+  const didHydrateRef = useRef(false);
+
+  // Hydrate from localStorage on first mount
+  useEffect(() => {
+    if (didHydrateRef.current) return;
+    didHydrateRef.current = true;
+
+    try {
+      const raw = localStorage.getItem('siteMonitor.sites');
+      if (raw) {
+        const parsed = JSON.parse(raw) as any[];
+        const restored: Site[] = (parsed || []).map((s: any) => ({
+          ...s,
+          lastChecked: s?.lastChecked ? new Date(s.lastChecked) : new Date(),
+        }));
+        setSites(restored);
+        return;
+      }
+    } catch (e) {
+      console.warn('Falha ao carregar sites do localStorage:', e);
+    }
+
+    // Optional seed from environment if no saved sites
+    const name = (import.meta as any)?.env?.VITE_DEFAULT_SITE_NAME as string | undefined;
+    const url = (import.meta as any)?.env?.VITE_DEFAULT_SITE_URL as string | undefined;
+    if (name && url) {
+      const seeded: Site = {
+        id: Date.now().toString(),
+        name,
+        url,
+        expectedContent: undefined,
+        checkContent: false,
+        status: 'checking',
+        lastChecked: new Date(),
+        statusCode: 0,
+        errorMessage: '',
+        contentFound: false,
+        uptime: 100,
+        totalChecks: 0,
+        successfulChecks: 0,
+      };
+      setSites([seeded]);
+    }
+  }, []);
+
+  // Persist to localStorage whenever sites change
+  useEffect(() => {
+    try {
+      const serializable = sites.map(s => ({
+        ...s,
+        lastChecked: s.lastChecked?.toISOString?.() || new Date().toISOString(),
+      }));
+      localStorage.setItem('siteMonitor.sites', JSON.stringify(serializable));
+    } catch (e) {
+      console.warn('Falha ao salvar sites no localStorage:', e);
+    }
+  }, [sites]);
 
   const checkSiteStatus = useCallback(async (site: Site): Promise<Partial<Site>> => {
     const startTime = Date.now();

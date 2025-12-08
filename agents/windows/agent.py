@@ -4,13 +4,33 @@ import time
 import subprocess
 import platform
 import socket
+import threading
+from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import requests
 
 DEFAULT_INTERVAL = 60
+
+@dataclass
+class SpeedTestResult:
+    download_mbps: float
+    upload_mbps: float
+    timestamp: str
+
+@dataclass
+class PingResult:
+    ip: str
+    reachable: bool
+    avg_latency_ms: Optional[float]
+    packet_loss: Optional[float]
+    timestamp: str
+
+# Variáveis globais
+last_speed_test: Optional[SpeedTestResult] = None
+last_ping_results: List[PingResult] = []
 
 
 def load_agent_config() -> Dict[str, Any]:
@@ -19,16 +39,26 @@ def load_agent_config() -> Dict[str, Any]:
     if cfg_path.exists():
         try:
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception as e:
+            print(f"Erro ao carregar configuração: {e}")
             cfg = {}
-    # Env overrides
+    
+    # Configurações básicas
     site = os.getenv("AGENT_SITE", cfg.get("site", "default"))
-    server = os.getenv("AGENT_SERVER", cfg.get("server", "http://92.113.38.123:9999"))
-    token = os.getenv("AGENT_TOKEN", cfg.get("token"))
+    server = os.getenv("AGENT_SERVER", cfg.get("server", "http://localhost:9000"))
+    token = os.getenv("AGENT_TOKEN", cfg.get("token", ""))
+    agent_name = os.getenv("AGENT_NAME", cfg.get("agent_name", socket.gethostname()))
+    
+    # Configurações de intervalo e loop
     interval_sec = int(os.getenv("AGENT_INTERVAL_SEC", str(cfg.get("interval_sec", DEFAULT_INTERVAL))))
-    loop = os.getenv("AGENT_LOOP", str(cfg.get("loop", "false"))).lower() in ("1", "true", "yes")
+    loop = os.getenv("AGENT_LOOP", str(cfg.get("loop", "true"))).lower() in ("1", "true", "yes")
+    command_check_interval = int(os.getenv("AGENT_COMMAND_CHECK_INTERVAL", str(cfg.get("command_check_interval", 5))))
+    
+    # Configurações de câmeras e alvos de ping
     cameras = cfg.get("cameras") if isinstance(cfg.get("cameras"), list) else []
-    # Speedtest options (optional)
+    ping_targets = cfg.get("ping_targets") if isinstance(cfg.get("ping_targets"), list) else []
+    
+    # Configurações de teste de velocidade
     speed_enabled = os.getenv("AGENT_SPEEDTEST", str(cfg.get("speedtest", "1"))).lower() in ("1", "true", "yes")
     try:
         speed_dl = int(os.getenv("AGENT_SPEEDTEST_DOWNLOAD_BYTES", str(cfg.get("speed_download_bytes", 1024 * 1024))))
@@ -40,11 +70,14 @@ def load_agent_config() -> Dict[str, Any]:
         speed_ul = 512 * 1024
     return {
         "site": site,
+        "agent_name": agent_name,
         "server": server.rstrip("/"),
         "token": token,
         "interval_sec": interval_sec,
         "loop": loop,
+        "command_check_interval": command_check_interval,
         "cameras": cameras,
+        "ping_targets": ping_targets,
         "speedtest": speed_enabled,
         "speed_download_bytes": speed_dl,
         "speed_upload_bytes": speed_ul,
@@ -103,173 +136,270 @@ def ping_ip(ip: str, count: int = 2, timeout_ms: int = 800) -> Tuple[bool, Optio
     except Exception as e:
         return False, None, None, f"ping error: {e}"
 
+def get_agent_info(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Retorna informações do agente"""
+    return {
+        "agent_name": cfg.get("agent_name", "unnamed-agent"),
+        "hostname": socket.gethostname(),
+        "platform": platform.system(),
+        "python_version": platform.python_version(),
+        "ip_address": socket.gethostbyname(socket.gethostname()),
+        "site": cfg.get("site", "default"),
+        "version": "1.0.0"
+    }
 
-def test_network() -> Dict[str, Any]:
-    net: Dict[str, Any] = {}
-    reachable_1, avg1, _, _ = ping_ip("1.1.1.1", count=2)
-    reachable_8, avg8, _, _ = ping_ip("8.8.8.8", count=2)
-    net["ping_1_1_1_1_ms"] = avg1 if reachable_1 else None
-    net["ping_8_8_8_8_ms"] = avg8 if reachable_8 else None
-    # DNS
+def run_network_test(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Executa todos os testes de rede e retorna os resultados"""
+    global last_speed_test, last_ping_results
+    
+    print("Iniciando teste de rede...")
+    
+    # Executar teste de velocidade se configurado
+    speed_result = None
+    if cfg.get("speedtest", True):
+        try:
+            print("Executando teste de velocidade...")
+            speed = speedtest(
+                cfg["server"],
+                cfg.get("speed_download_bytes", 1024*1024),
+                cfg.get("speed_upload_bytes", 512*1024),
+                cfg.get("token")
+            )
+            speed_result = SpeedTestResult(
+                download_mbps=speed.get("download_mbps", 0),
+                upload_mbps=speed.get("upload_mbps", 0),
+                timestamp=datetime.now(timezone.utc).isoformat()
+            )
+            last_speed_test = speed_result
+            print(f"Teste de velocidade concluído: {speed_result.download_mbps:.2f} Mbps down, {speed_result.upload_mbps:.2f} Mbps up")
+        except Exception as e:
+            print(f"Erro no teste de velocidade: {e}")
+
+    # Executar ping nos alvos configurados
+    ping_targets = list(set(cfg.get("ping_targets", []) + cfg.get("cameras", [])))
+    ping_results = []
+    
+    for target in ping_targets:
+        if not target or not isinstance(target, str) or not target.strip():
+            continue
+            
+        target = target.strip()
+        print(f"Testando ping para {target}...")
+        
+        try:
+            reachable, avg_ms, loss_pct, _ = ping_ip(target)
+            ping_result = PingResult(
+                ip=target,
+                reachable=reachable,
+                avg_latency_ms=avg_ms,
+                packet_loss=loss_pct,
+                timestamp=datetime.now(timezone.utc).isoformat()
+            )
+            ping_results.append(ping_result)
+            status = "OK" if reachable else "FALHA"
+            print(f"  {target}: {status} (latência: {avg_ms or 'N/A'}ms, perda: {loss_pct or 'N/A'}%)")
+        except Exception as e:
+            print(f"  Erro ao testar {target}: {e}")
+    
+    last_ping_results = ping_results
+    
+    # Preparar resultado final
+    result = {
+        "agent_info": get_agent_info(cfg),
+        "speed_test": asdict(speed_result) if speed_result else None,
+        "ping_results": [asdict(r) for r in ping_results],
+        "timestamp": datetime.now(timezone.utc).isoformat()
+    }
+    
+    return result
+
+def check_for_commands(cfg: Dict[str, Any]) -> None:
+    """Verifica se há comandos pendentes no servidor"""
+    if not cfg.get("server"):
+        return
+        
     try:
-        socket.gethostbyname("google.com")
-        net["dns_ok"] = True
-    except Exception:
-        net["dns_ok"] = False
-    # HTTP
-    try:
-        requests.get("https://www.google.com", timeout=5)
-        net["http_ok"] = True
-    except Exception:
-        net["http_ok"] = False
-    return net
+        headers = {}
+        if cfg.get("token"):
+            headers["Authorization"] = f"Bearer {cfg['token']}"
+        
+        response = requests.get(
+            f"{cfg['server']}/api/agent/commands",
+            headers=headers,
+            params={"agent_name": cfg.get("agent_name")},
+            timeout=10
+        )
+        
+        if response.status_code == 200:
+            data = response.json()
+            commands = data.get("commands", [])
+            
+            for cmd in commands:
+                if cmd.get("type") == "run_network_test":
+                    print("\n=== Comando recebido: Executar teste de rede ===")
+                    result = run_network_test(cfg)
+                    
+                    # Enviar resultados de volta para o servidor
+                    try:
+                        post_url = f"{cfg['server']}/api/agent/test_results"
+                        requests.post(
+                            post_url,
+                            json=result,
+                            headers=headers,
+                            timeout=30
+                        )
+                        print("Resultados enviados para o servidor com sucesso!")
+                    except Exception as e:
+                        print(f"Erro ao enviar resultados: {e}")
+                
+                elif cmd.get("type") == "update_ping_targets":
+                    print("\n=== Atualizando alvos de ping ===")
+                    new_targets = cmd.get("targets", [])
+                    if isinstance(new_targets, list):
+                        # Atualizar configuração local
+                        cfg["ping_targets"] = new_targets
+                        
+                        # Salvar no arquivo de configuração
+                        try:
+                            cfg_path = Path(__file__).parent / "agent.json"
+                            current_cfg = {}
+                            if cfg_path.exists():
+                                current_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                            
+                            current_cfg["ping_targets"] = new_targets
+                            cfg_path.write_text(json.dumps(current_cfg, indent=2), encoding="utf-8")
+                            print(f"Alvos de ping atualizados: {', '.join(new_targets) if new_targets else 'Nenhum'}")
+                        except Exception as e:
+                            print(f"Erro ao salvar alvos de ping: {e}")
+    
+    except requests.exceptions.RequestException as e:
+        print(f"Erro ao verificar comandos: {e}")
+    except Exception as e:
+        print(f"Erro inesperado ao verificar comandos: {e}")
 
+def run_command_loop(cfg: Dict[str, Any]) -> None:
+    """Loop principal de verificação de comandos"""
+    print(f"\nIniciando loop de verificação de comandos (intervalo: {cfg.get('command_check_interval', 5)}s)")
+    
+    while True:
+        try:
+            check_for_commands(cfg)
+        except Exception as e:
+            print(f"Erro no loop de comandos: {e}")
+        
+        time.sleep(cfg.get("command_check_interval", 5))
 
-def bytes_to_mbps(byte_count: int, seconds: float) -> Optional[float]:
-    try:
-        if seconds <= 0:
-            return None
-        # Mbps = (bytes * 8) / (seconds * 1e6)
-        return round((byte_count * 8) / (seconds * 1_000_000), 2)
-    except Exception:
-        return None
-
-
-def speedtest(server: str, download_bytes: int, upload_bytes: int, token: Optional[str]) -> Dict[str, Any]:
+def speedtest(server: str, download_bytes: int, upload_bytes: int, token: Optional[str] = None) -> Dict[str, float]:
     """Measure download/upload throughput using API endpoints provided by the server.
     Returns: { download_mbps, upload_mbps }
     """
-    out: Dict[str, Any] = {"download_mbps": None, "upload_mbps": None}
-    headers = {"X-Agent-Token": token} if token else {}
-
-    # Download test
-    try:
-        url_dl = f"{server}/api/speedtest/download?size_bytes={max(1, int(download_bytes))}"
-        t0 = time.monotonic()
-        r = requests.get(url_dl, headers=headers, stream=True, timeout=15)
-        r.raise_for_status()
-        total = 0
-        for chunk in r.iter_content(chunk_size=64 * 1024):
-            if not chunk:
-                continue
-            total += len(chunk)
-        dt = time.monotonic() - t0
-        out["download_mbps"] = bytes_to_mbps(total, dt)
-    except Exception:
-        pass
-
-    # Upload test
-    try:
-        url_ul = f"{server}/api/speedtest/upload"
-        payload = b"\x00" * max(1, int(upload_bytes))
-        t0 = time.monotonic()
-        r = requests.post(url_ul, headers=headers, data=payload, timeout=15)
-        r.raise_for_status()
-        # Prefer server-acknowledged bytes if available
-        acknowledged = None
-        try:
-            js = r.json()
-            acknowledged = int(js.get("received_bytes")) if isinstance(js, dict) else None
-        except Exception:
-            acknowledged = None
-        sent = acknowledged if acknowledged is not None else len(payload)
-        dt = time.monotonic() - t0
-        out["upload_mbps"] = bytes_to_mbps(sent, dt)
-    except Exception:
-        pass
-
-    return out
-
-
-def get_host_name() -> str:
-    return platform.node() or os.getenv("COMPUTERNAME", "unknown-host")
-
-
-def fetch_server_config(server: str, site: str, token: Optional[str]) -> Optional[Dict[str, Any]]:
-    url = f"{server}/api/agents/{site}/config"
-    headers = {"X-Agent-Token": token} if token else {}
-    try:
-        r = requests.get(url, headers=headers, timeout=8)
-        if r.status_code == 200:
-            return r.json()
-        else:
-            print(f"[agent] config HTTP {r.status_code}: {r.text[:200]}")
-            return None
-    except Exception as e:
-        print(f"[agent] config error: {e}")
-        return None
-
-
-def post_report(server: str, site: str, token: Optional[str], payload: Dict[str, Any]) -> bool:
-    url = f"{server}/api/agents/{site}/report"
-    headers = {"Content-Type": "application/json"}
+    headers = {}
     if token:
-        headers["X-Agent-Token"] = token
+        headers["Authorization"] = f"Bearer {token}"
+    
+    # Teste de download
+    download_speed = 0.0
+    start_dl = time.time()
     try:
-        r = requests.post(url, headers=headers, json=payload, timeout=10)
-        if r.status_code == 200:
-            print(f"[agent] report ok: {r.json()}")
-            return True
-        else:
-            print(f"[agent] report HTTP {r.status_code}: {r.text[:200]}")
-            return False
+        print("  Iniciando teste de download...")
+        dl_resp = requests.get(
+            f"{server}/speedtest/download?size={download_bytes}",
+            headers=headers,
+            timeout=30,
+            stream=True
+        )
+        dl_resp.raise_for_status()
+        
+        # Ler todos os dados para medir a velocidade
+        dl_data = b""
+        for chunk in dl_resp.iter_content(chunk_size=8192):
+            if not chunk:
+                break
+            dl_data += chunk
+            
+        dl_time = time.time() - start_dl
+        if dl_time > 0:
+            download_speed = len(dl_data) * 8 / dl_time / 1_000_000  # Mbps
+            print(f"  Download: {download_speed:.2f} Mbps")
     except Exception as e:
-        print(f"[agent] report error: {e}")
-        return False
-
-
-def run_once(cfg: Dict[str, Any]) -> None:
-    site: str = cfg["site"]
-    server: str = cfg["server"]
-    token: Optional[str] = cfg.get("token")
-
-    # 1) Obter lista de câmeras do servidor (ou fallback para config local)
-    conf = fetch_server_config(server, site, token)
-    cameras: List[Dict[str, Any]] = []
-    if conf and isinstance(conf.get("cameras"), list):
-        for c in conf["cameras"]:
-            if isinstance(c, dict) and c.get("ip"):
-                cameras.append({"name": c.get("name"), "ip": c.get("ip")})
-    else:
-        # fallback local
-        for c in cfg.get("cameras", []):
-            if isinstance(c, dict) and c.get("ip"):
-                cameras.append({"name": c.get("name"), "ip": c.get("ip")})
-
-    # 2) Testes de rede
-    net = test_network()
-    # 2.1) Speedtest (opcional)
-    if cfg.get("speedtest"):
-        st = speedtest(server, cfg.get("speed_download_bytes", 1024 * 1024), cfg.get("speed_upload_bytes", 512 * 1024), token)
-        net.update(st)
-
-    # 3) Pingar cameras
-    cam_reports: List[Dict[str, Any]] = []
-    for c in cameras:
-        ip = c.get("ip")
-        name = c.get("name")
-        reachable, avg_ms, loss, _out = ping_ip(ip, count=2)
-        cam_reports.append({
-            "name": name,
-            "ip": ip,
-            "status": "up" if reachable else "down",
-            "latency_ms": avg_ms,
-            "packet_loss": loss
-        })
-
-    # 4) Montar payload
-    payload = {
-        "site": site,
-        "host": get_host_name(),
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "network": net,
-        "cameras": cam_reports,
-        "agent": {"version": "1.0.0", "interval_sec": cfg.get("interval_sec", DEFAULT_INTERVAL)}
+        print(f"  Erro no teste de download: {e}")
+    
+    # Pequena pausa entre os testes
+    time.sleep(1)
+    
+    # Teste de upload
+    upload_speed = 0.0
+    start_ul = time.time()
+    try:
+        print("  Iniciando teste de upload...")
+        # Gerar dados aleatórios para upload
+        import random
+        upload_data = bytes([random.randint(0, 255) for _ in range(upload_bytes)])
+        
+        ul_resp = requests.post(
+            f"{server}/speedtest/upload",
+            headers=headers,
+            data=upload_data,
+            timeout=30
+        )
+        ul_resp.raise_for_status()
+        
+        upload_time = time.time() - start_ul
+        if upload_time > 0:
+            upload_speed = len(upload_data) * 8 / upload_time / 1_000_000  # Mbps
+            print(f"  Upload: {upload_speed:.2f} Mbps")
+    except Exception as e:
+        print(f"  Erro no teste de upload: {e}")
+    
+    return {
+        "download_mbps": round(download_speed, 2),
+        "upload_mbps": round(upload_speed, 2)
     }
 
-    # 5) Enviar
-    post_report(server, site, token, payload)
+def post_report(server: str, site: str, token: Optional[str], payload: Dict[str, Any]) -> bool:
+    """Send report to the server"""
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    
+    try:
+        response = requests.post(
+            f"{server}/api/report/{site}",
+            json=payload,
+            headers=headers,
+            timeout=10
+        )
+        if response.status_code != 200:
+            print(f"Erro ao enviar relatório: {response.status_code} - {response.text}")
+            return False
+        return True
+    except Exception as e:
+        print(f"Erro ao enviar relatório: {e}")
+        return False
 
+def run_once(cfg: Dict[str, Any]) -> None:
+    """Run one monitoring cycle"""
+    print(f"\n=== Iniciando monitoramento ===")
+    print(f"Site: {cfg.get('site', 'N/A')}")
+    print(f"Agente: {cfg.get('agent_name', 'N/A')}")
+    print(f"Servidor: {cfg.get('server', 'N/A')}")
+    
+    # Executar teste de rede
+    result = run_network_test(cfg)
+    
+    # Enviar relatório para o servidor, se configurado
+    if cfg.get("server"):
+        print("\nEnviando relatório para o servidor...")
+        success = post_report(
+            cfg["server"], 
+            cfg["site"], 
+            cfg.get("token"), 
+            result
+        )
+        if success:
+            print("Relatório enviado com sucesso!")
+        else:
+            print("Falha ao enviar relatório")
 
 if __name__ == "__main__":
     config = load_agent_config()
