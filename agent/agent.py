@@ -23,7 +23,7 @@ def load_agent_config() -> Dict[str, Any]:
             cfg = {}
     # Env overrides
     site = os.getenv("AGENT_SITE", cfg.get("site", "default"))
-    server = os.getenv("AGENT_SERVER", cfg.get("server", "http://92.113.38.123:9999"))
+    server = os.getenv("AGENT_SERVER", cfg.get("server", "http://92.113.38.123:9998"))
     token = os.getenv("AGENT_TOKEN", cfg.get("token"))
     interval_sec = int(os.getenv("AGENT_INTERVAL_SEC", str(cfg.get("interval_sec", DEFAULT_INTERVAL))))
     loop = os.getenv("AGENT_LOOP", str(cfg.get("loop", "false"))).lower() in ("1", "true", "yes")

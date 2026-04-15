@@ -4,6 +4,7 @@ import { useAgentSites } from '../hooks/useAgentSites';
 import { AgentSiteSummary } from '../types';
 import { toast } from 'react-hot-toast';
 import PingTargetsManager from './PingTargetsManager';
+import Speedometer from './Speedometer';
 
 function StatusPill({ status }: { status: AgentSiteSummary['status'] }) {
   const base = 'px-2 py-0.5 rounded-full text-xs font-semibold';
@@ -24,7 +25,7 @@ export const AgentSitesTab: React.FC = () => {
     pingTargets,
     fetchPingTargets,
     savePingTargets,
-  } = useAgentSites(30000);
+  } = useAgentSites(5000);
   
   const [isTestingAll, setIsTestingAll] = useState(false);
   const [expandedSites, setExpandedSites] = useState<Record<string, boolean>>({});
@@ -187,7 +188,27 @@ export const AgentSitesTab: React.FC = () => {
                     <tr>
                       <td colSpan={6} className="px-4 py-3 bg-gray-50 border-t border-gray-200">
                         <div className="max-w-4xl mx-auto">
-<PingTargetsManager
+                          {/* Velocímetros de Download/Upload */}
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 mb-6">
+                            <div className="bg-white rounded-lg shadow p-4 border">
+                              <Speedometer
+                                label="DOWNLOAD"
+                                value={(s as any)?.download_mbps ?? null}
+                                max={1000}
+                                color="emerald"
+                              />
+                            </div>
+                            <div className="bg-white rounded-lg shadow p-4 border">
+                              <Speedometer
+                                label="UPLOAD"
+                                value={(s as any)?.upload_mbps ?? null}
+                                max={1000}
+                                color="blue"
+                              />
+                            </div>
+                          </div>
+
+                          <PingTargetsManager
                             initialTargets={pingTargets[s.site] || []}
                             onSave={async (targets) => {
                               return handleSavePingTargets(s.site, targets);

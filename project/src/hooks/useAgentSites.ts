@@ -10,7 +10,7 @@ export interface PingTargetWithId extends PingTarget {
   id: string;
 }
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:9000';
+const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:9998';
 
 export function useAgentSites(pollIntervalMs: number = 30000) {
   const [summaries, setSummaries] = useState<AgentSiteSummary[]>([]);
